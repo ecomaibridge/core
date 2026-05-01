@@ -1,0 +1,26 @@
+# Configuration (contains credentials)
+config/config.php
+
+# Runtime data
+cache/
+data/
+logs/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Internal-only files (kept locally, never pushed)
+DO-NOT-INCLUDE/
+AUDIT-CUT-LIST.md
+
+# Build artifacts
+*.zip

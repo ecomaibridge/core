@@ -1,0 +1,58 @@
+RewriteEngine On
+
+# Set the base directory (change this to match your install path)
+# Examples: /ecomaibridge/ or / if installed at root
+RewriteBase /ecomaibridge/
+
+# Protect sensitive directories
+RewriteRule ^config/ - [F,L]
+RewriteRule ^logs/ - [F,L]
+RewriteRule ^src/ - [F,L]
+RewriteRule ^docs/ - [F,L]
+RewriteRule ^tests/ - [F,L]
+RewriteRule ^data/ - [F,L]
+
+# Protect dot files (except .well-known)
+RewriteRule ^\.(?!well-known/) - [F,L]
+
+# Route .well-known discovery manifest to front controller (must be before directory check)
+RewriteRule ^\.well-known/ai-bridge\.json$ index.php [L,QSA]
+
+# Don't rewrite existing files and directories
+RewriteCond %{REQUEST_FILENAME} -f
+RewriteRule ^ - [L]
+
+RewriteCond %{REQUEST_FILENAME} -d
+RewriteRule ^ - [L]
+
+# Route PRO admin panel to front controller
+RewriteRule ^pro/?$ index.php [L,QSA]
+
+# Route MCP endpoint to front controller
+RewriteRule ^mcp/?$ index.php [L,QSA]
+
+# Route all /ai/* requests to the front controller
+RewriteRule ^ai/(.*)$ index.php [L,QSA]
+
+# Security headers
+<IfModule mod_headers.c>
+    Header unset X-Powered-By
+    Header set X-Content-Type-Options "nosniff"
+    Header set X-Frame-Options "DENY"
+    Header set X-XSS-Protection "1; mode=block"
+    Header set Referrer-Policy "strict-origin-when-cross-origin"
+    Header set Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+</IfModule>
+
+# Enable compression for JSON responses
+<IfModule mod_deflate.c>
+    AddOutputFilterByType DEFLATE application/json
+</IfModule>
+
+# Prevent directory listing
+Options -Indexes
+
+# Deny access to sensitive file types
+<FilesMatch "\.(md|log|example\.php)$">
+    Require all denied
+</FilesMatch>
