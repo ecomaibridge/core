@@ -54,23 +54,45 @@ class SearchProductsAction extends BaseAction
                 'required' => false,
                 'enum' => ['full', 'summary', 'compact'],
             ],
+            'min_price' => [
+                'type' => 'number',
+                'required' => false,
+            ],
+            'max_price' => [
+                'type' => 'number',
+                'required' => false,
+            ],
+            'category' => [
+                'type' => 'string',
+                'required' => false,
+            ],
+            'exclude_out_of_stock' => [
+                'type' => 'boolean',
+                'required' => false,
+            ],
         ];
     }
 
     public function execute(array $input, ConnectorInterface $connector): array
     {
-        $query = $input['query'];
-        $limit = (int)($input['limit'] ?? 20);
-        $mode = $input['mode'] ?? 'summary';
+        $query             = $input['query'];
+        $limit             = (int)($input['limit'] ?? 20);
+        $mode              = $input['mode'] ?? 'summary';
+        $excludeOutOfStock = isset($input['exclude_out_of_stock']) ? (bool)$input['exclude_out_of_stock'] : true;
+        $minPrice          = isset($input['min_price']) && is_numeric($input['min_price']) ? (float)$input['min_price'] : null;
+        $maxPrice          = isset($input['max_price']) && is_numeric($input['max_price']) ? (float)$input['max_price'] : null;
+        $category          = (isset($input['category']) && $input['category'] !== '' && $input['category'] !== null)
+            ? (string)$input['category']
+            : null;
 
-        $rawProducts = $connector->searchProducts($query, $limit);
+        $rawProducts = $connector->searchProducts($query, $limit, $excludeOutOfStock, $minPrice, $maxPrice, $category);
 
         $transformer = new ProductTransformer();
-        $products = $transformer->transformBatch($rawProducts, $mode);
+        $products    = $transformer->transformBatch($rawProducts, $mode);
 
         return [
-            'query' => $query,
-            'count' => count($products),
+            'query'    => $query,
+            'count'    => count($products),
             'products' => $products,
         ];
     }

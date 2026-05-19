@@ -147,14 +147,42 @@ class OpenCartConnector extends BaseConnector
     }
 
     /**
-     * Search products by query.
+     * Search products by query with optional price / category / stock filters.
      */
-    public function searchProducts(string $query, int $limit = 20): array
-    {
+    public function searchProducts(
+        string $query,
+        int $limit = 20,
+        bool $excludeOutOfStock = true,
+        ?float $minPrice = null,
+        ?float $maxPrice = null,
+        ?string $category = null
+    ): array {
         $limit = min($limit, Config::get('api.pagination.max_limit', 100));
         $searchTerm = '%' . $query . '%';
 
-        $stmt = $this->db->prepare("
+        $extraWhere    = [];
+        $extraBindings = [];
+
+        if ($minPrice !== null) {
+            $extraWhere[]                = 'p.price >= :min_price';
+            $extraBindings[':min_price'] = $minPrice;
+        }
+        if ($maxPrice !== null) {
+            $extraWhere[]                = 'p.price <= :max_price';
+            $extraBindings[':max_price'] = $maxPrice;
+        }
+        if ($excludeOutOfStock) {
+            // OpenCart marks subtract=0 for items with untracked stock — keep those.
+            $extraWhere[] = '(p.quantity > 0 OR p.subtract = 0)';
+        }
+        if ($category !== null && $category !== '') {
+            $extraWhere[]                = 'cd.name LIKE :category';
+            $extraBindings[':category'] = '%' . $category . '%';
+        }
+
+        $extraWhereSql = $extraWhere ? ' AND ' . implode(' AND ', $extraWhere) : '';
+
+        $sql = "
             SELECT DISTINCT p.product_id, p.model, p.sku, p.price, p.quantity,
                    p.stock_status_id, p.image, p.weight, p.length, p.width, p.height,
                    p.status, p.date_added, p.date_modified,
@@ -176,11 +204,14 @@ class OpenCartConnector extends BaseConnector
                   OR p.sku LIKE :q5
                   OR cd.name LIKE :q6
               )
+              {$extraWhereSql}
             ORDER BY
                 CASE WHEN pd.name LIKE :q7 THEN 0 ELSE 1 END,
                 pd.name ASC
             LIMIT :limit
-        ");
+        ";
+
+        $stmt = $this->db->prepare($sql);
         $stmt->bindValue(':lang_id', $this->languageId, PDO::PARAM_INT);
         $stmt->bindValue(':lang_id2', $this->languageId, PDO::PARAM_INT);
         $stmt->bindValue(':q1', $searchTerm);
@@ -191,6 +222,9 @@ class OpenCartConnector extends BaseConnector
         $stmt->bindValue(':q6', $searchTerm);
         $stmt->bindValue(':q7', $searchTerm);
         $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        foreach ($extraBindings as $name => $value) {
+            $stmt->bindValue($name, $value);
+        }
         $stmt->execute();
 
         $products = $stmt->fetchAll();

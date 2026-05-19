@@ -109,21 +109,72 @@ class WooConnector extends BaseConnector
     }
 
     /**
-     * Search products by query.
+     * Search products by query with optional price / category / stock filters.
      */
-    public function searchProducts(string $query, int $limit = 20): array
-    {
+    public function searchProducts(
+        string $query,
+        int $limit = 20,
+        bool $excludeOutOfStock = true,
+        ?float $minPrice = null,
+        ?float $maxPrice = null,
+        ?string $category = null
+    ): array {
         $limit = min($limit, Config::get('api.pagination.max_limit', 100));
         $searchTerm = '%' . $query . '%';
 
-        $stmt = $this->db->prepare("
+        $postmetaTable          = $this->table('postmeta');
+        $termRelationshipsTable = $this->table('term_relationships');
+        $termTaxonomyTable      = $this->table('term_taxonomy');
+        $termsTable             = $this->table('terms');
+
+        $extraWhere    = [];
+        $extraBindings = [];
+
+        if ($minPrice !== null) {
+            $extraWhere[] = "EXISTS (SELECT 1 FROM {$postmetaTable} pmp
+                WHERE pmp.post_id = p.ID
+                  AND pmp.meta_key = '_price'
+                  AND pmp.meta_value != ''
+                  AND CAST(pmp.meta_value AS DECIMAL(10,2)) >= :min_price)";
+            $extraBindings[':min_price'] = $minPrice;
+        }
+        if ($maxPrice !== null) {
+            $extraWhere[] = "EXISTS (SELECT 1 FROM {$postmetaTable} pmm
+                WHERE pmm.post_id = p.ID
+                  AND pmm.meta_key = '_price'
+                  AND pmm.meta_value != ''
+                  AND CAST(pmm.meta_value AS DECIMAL(10,2)) <= :max_price)";
+            $extraBindings[':max_price'] = $maxPrice;
+        }
+        if ($excludeOutOfStock) {
+            $extraWhere[] = "NOT EXISTS (SELECT 1 FROM {$postmetaTable} pms
+                WHERE pms.post_id = p.ID
+                  AND pms.meta_key = '_stock_status'
+                  AND pms.meta_value = 'outofstock')";
+        }
+        if ($category !== null && $category !== '') {
+            $extraWhere[] = "EXISTS (
+                SELECT 1 FROM {$termRelationshipsTable} tr2
+                JOIN {$termTaxonomyTable} tt2 ON tr2.term_taxonomy_id = tt2.term_taxonomy_id
+                    AND tt2.taxonomy = 'product_cat'
+                JOIN {$termsTable} t2 ON tt2.term_id = t2.term_id
+                WHERE tr2.object_id = p.ID
+                  AND (t2.name LIKE :category OR t2.slug LIKE :category)
+            )";
+            $extraBindings[':category'] = '%' . $category . '%';
+        }
+
+        $extraWhereSql = $extraWhere ? ' AND ' . implode(' AND ', $extraWhere) : '';
+
+        $sql = "
             SELECT DISTINCT p.ID, p.post_title, p.post_content, p.post_excerpt,
                    p.post_name, p.post_status, p.post_date, p.post_modified
             FROM {$this->table('posts')} p
-            LEFT JOIN {$this->table('postmeta')} pm ON p.ID = pm.post_id AND pm.meta_key = '_sku'
-            LEFT JOIN {$this->table('term_relationships')} tr ON p.ID = tr.object_id
-            LEFT JOIN {$this->table('term_taxonomy')} tt ON tr.term_taxonomy_id = tt.term_taxonomy_id AND tt.taxonomy = 'product_cat'
-            LEFT JOIN {$this->table('terms')} t ON tt.term_id = t.term_id
+            LEFT JOIN {$postmetaTable} pm ON p.ID = pm.post_id AND pm.meta_key = '_sku'
+            LEFT JOIN {$termRelationshipsTable} tr ON p.ID = tr.object_id
+            LEFT JOIN {$termTaxonomyTable} tt ON tr.term_taxonomy_id = tt.term_taxonomy_id
+                AND tt.taxonomy = 'product_cat'
+            LEFT JOIN {$termsTable} t ON tt.term_id = t.term_id
             WHERE p.post_type = 'product'
               AND p.post_status = 'publish'
               AND (
@@ -133,11 +184,14 @@ class WooConnector extends BaseConnector
                   OR pm.meta_value LIKE :q4
                   OR t.name LIKE :q5
               )
+              {$extraWhereSql}
             ORDER BY
                 CASE WHEN p.post_title LIKE :q6 THEN 0 ELSE 1 END,
                 p.post_title ASC
             LIMIT :limit
-        ");
+        ";
+
+        $stmt = $this->db->prepare($sql);
         $stmt->bindValue(':q1', $searchTerm);
         $stmt->bindValue(':q2', $searchTerm);
         $stmt->bindValue(':q3', $searchTerm);
@@ -145,6 +199,9 @@ class WooConnector extends BaseConnector
         $stmt->bindValue(':q5', $searchTerm);
         $stmt->bindValue(':q6', $searchTerm);
         $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        foreach ($extraBindings as $name => $value) {
+            $stmt->bindValue($name, $value);
+        }
         $stmt->execute();
 
         $products = $stmt->fetchAll();

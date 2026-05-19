@@ -41,11 +41,28 @@ interface ConnectorInterface
     public function getProductById(int $id): ?array;
 
     /**
-     * Search products by query string.
+     * Search products by query string with optional filters.
      *
-     * @return array Matching raw product rows
+     * Filter args are passed through from the LLM tool call so customers can ask
+     * things like "jackets under $100" and the connector applies the constraints
+     * at the database layer. Null/missing filters apply no restriction.
+     *
+     * @param string      $query             Keyword(s) to search for.
+     * @param int         $limit             Max number of rows to return.
+     * @param bool        $excludeOutOfStock When true, omit products with no stock (default true).
+     * @param float|null  $minPrice          Inclusive lower price bound, or null for no lower bound.
+     * @param float|null  $maxPrice          Inclusive upper price bound, or null for no upper bound.
+     * @param string|null $category          Category name or slug to restrict to, or null for no restriction.
+     * @return array Matching raw product rows.
      */
-    public function searchProducts(string $query, int $limit = 20): array;
+    public function searchProducts(
+        string $query,
+        int $limit = 20,
+        bool $excludeOutOfStock = true,
+        ?float $minPrice = null,
+        ?float $maxPrice = null,
+        ?string $category = null
+    ): array;
 
     /**
      * Get products by multiple IDs (batch).

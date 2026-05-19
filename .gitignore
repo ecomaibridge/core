@@ -21,6 +21,8 @@ desktop.ini
 # Internal-only files (kept locally, never pushed)
 DO-NOT-INCLUDE/
 AUDIT-CUT-LIST.md
+PORT_CHECKLIST.md
+test.html
 
 # Build artifacts
 *.zip

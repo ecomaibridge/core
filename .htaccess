@@ -1,8 +1,7 @@
 RewriteEngine On
 
-# Set the base directory (change this to match your install path)
-# Examples: /ecomaibridge/ or / if installed at root
-RewriteBase /ecomaibridge/
+# No RewriteBase: paths resolve relative to this .htaccess file's directory.
+# Works at any install path (e.g. /ecomaibridge/, /shop/ecomaibridge/, /).
 
 # Protect sensitive directories
 RewriteRule ^config/ - [F,L]

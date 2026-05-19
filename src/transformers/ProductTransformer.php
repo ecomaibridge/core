@@ -146,6 +146,11 @@ class ProductTransformer implements TransformerInterface
         }
 
         if ($textConfig['strip_html'] ?? true) {
+            // Remove <script>/<style> blocks and HTML comments first — strip_tags()
+            // drops the tags but keeps their inner text, which leaks CSS rules and
+            // Word/Outlook conditional comments injected by visual page builders.
+            $text = preg_replace('@<(script|style)[^>]*?>.*?</\\1>@si', '', $text);
+            $text = preg_replace('/<!--.*?-->/s', '', $text);
             $text = strip_tags($text);
         }
 

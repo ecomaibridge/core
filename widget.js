@@ -36,11 +36,53 @@
   // Local overrides (optional)
   var cfg = window.EcomAIBridge || {};
 
+  // Persistence — survive same-tab navigation for 60 min
+  var STORAGE_KEY = 'eab_chat_v1';
+  var TTL_MS      = 60 * 60 * 1000;
+  var MAX_HISTORY = 10;
+  var messageLog  = [];
+
+  function loadStoredLog() {
+    try {
+      var raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.msgs)) return null;
+      if (typeof parsed.ts !== 'number' || (Date.now() - parsed.ts) > TTL_MS) {
+        try { window.localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+        return null;
+      }
+      return parsed.msgs;
+    } catch (e) { return null; }
+  }
+
+  function saveLog() {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        v: 1, ts: Date.now(), msgs: messageLog
+      }));
+    } catch (e) { /* quota / private mode — fail silently */ }
+  }
+
   // State
   var isOpen = false;
   var isLoading = false;
   var messages = [];
   var conversationHistory = [];
+
+  var CURRENCY_SYMBOLS = {
+    USD:'$', CAD:'C$', AUD:'A$', SGD:'S$', NZD:'NZ$', HKD:'HK$',
+    EUR:'€', GBP:'£', INR:'₹', JPY:'¥', CNY:'¥', KRW:'₩',
+    BRL:'R$', MXN:'$', RUB:'₽', TRY:'₺', ZAR:'R',
+    AED:'AED ', SAR:'SAR ', PKR:'Rs ', BDT:'৳', LKR:'Rs ',
+    THB:'฿', PHP:'₱', IDR:'Rp', MYR:'RM', VND:'₫',
+    CHF:'CHF ', SEK:'kr ', NOK:'kr ', DKK:'kr ', PLN:'zł '
+  };
+
+  function currencySymbol(code) {
+    var c = String(code || 'USD').toUpperCase();
+    return CURRENCY_SYMBOLS[c] || (c + ' ');
+  }
 
   // Fetch config from bridge, then initialize widget
   function initWidget(serverCfg) {
@@ -397,9 +439,7 @@
         <h3>' + escapeHtml(config.title) + '</h3>\
       </div>\
     </div>\
-    <div class="eab-messages" id="eab-messages">\
-      <div class="eab-msg eab-msg-bot">' + escapeHtml(config.welcome) + '</div>\
-    </div>\
+    <div class="eab-messages" id="eab-messages"></div>\
     <div class="eab-typing" id="eab-typing">\
       <div class="eab-typing-dots">\
         <div class="eab-typing-dot"></div>\
@@ -422,6 +462,27 @@
   var typingEl = document.getElementById('eab-typing');
   var inputEl = document.getElementById('eab-input');
   var sendBtn = document.getElementById('eab-send');
+
+  // ============================
+  // Hydrate from localStorage (survives same-tab navigation for 60 min)
+  // ============================
+  var stored = loadStoredLog();
+  if (stored && stored.length) {
+    messageLog = stored;
+    stored.forEach(function (m) {
+      renderMessage(m.role, m.text, m.products);
+      if (m.role === 'user') {
+        conversationHistory.push({ role: 'user', content: m.text });
+      } else if (m.role === 'bot') {
+        conversationHistory.push({ role: 'assistant', content: m.text });
+      }
+    });
+    if (conversationHistory.length > MAX_HISTORY * 2) {
+      conversationHistory = conversationHistory.slice(-MAX_HISTORY);
+    }
+  } else {
+    addMessage('bot', config.welcome);
+  }
 
   // ============================
   // Event handlers
@@ -474,35 +535,47 @@
         history: conversationHistory.slice(-10),
       }),
     })
-      .then(function (res) { return res.json(); })
-      .then(function (data) {
+      .then(function (res) {
+        return res.text().then(function (txt) {
+          var data = null;
+          try { data = JSON.parse(txt); } catch (e) { /* non-JSON body — leave data null */ }
+          return { ok: res.ok, status: res.status, data: data };
+        });
+      })
+      .then(function (resp) {
         typingEl.classList.remove('eab-show');
         isLoading = false;
         inputEl.disabled = false;
         sendBtn.disabled = false;
         inputEl.focus();
 
-        if (data.success && data.data) {
+        var data = resp.data;
+
+        if (data && data.success && data.data) {
           var reply = data.data.reply || 'Sorry, I could not process your request.';
           var products = data.data.products || [];
 
           conversationHistory.push({ role: 'assistant', content: reply });
           addMessage('bot', reply, products);
+        } else if (data && data.error && data.error.message) {
+          // Server returned a structured error envelope (rate-limit, auth, 5xx, etc.)
+          addMessage('bot', data.error.message);
         } else {
-          var errMsg = (data.error && data.error.message) || 'Something went wrong. Please try again.';
-          addMessage('bot', errMsg);
+          // Non-JSON body, or no recognised envelope
+          addMessage('bot', 'Something went wrong. Please try again.');
         }
 
         scrollToBottom();
       })
       .catch(function (err) {
+        // True network failure only (offline, DNS, aborted)
         typingEl.classList.remove('eab-show');
         isLoading = false;
         inputEl.disabled = false;
         sendBtn.disabled = false;
         inputEl.focus();
 
-        addMessage('bot', 'Sorry, I\'m having trouble connecting. Please try again in a moment.');
+        addMessage('bot', 'Network issue — please check your connection and try again.');
         scrollToBottom();
       });
   }
@@ -511,6 +584,12 @@
   // Add message to chat UI
   // ============================
   function addMessage(role, text, products) {
+    renderMessage(role, text, products);
+    messageLog.push({ role: role, text: text, products: products || null });
+    saveLog();
+  }
+
+  function renderMessage(role, text, products) {
     var msgDiv = document.createElement('div');
     msgDiv.className = 'eab-msg eab-msg-' + (role === 'user' ? 'user' : 'bot');
 
@@ -538,7 +617,7 @@
             imgHtml = '<img class="eab-product-img" src="' + escapeHtml(imgSrc) + '" alt="' + escapeHtml(p.title || '') + '" loading="lazy" onerror="this.style.display=\'none\'">';
           }
 
-          var priceText = p.price ? ('$' + Number(p.price).toFixed(2)) : '';
+          var priceText = p.price ? (currencySymbol(p.currency) + Number(p.price).toFixed(2)) : '';
           var availText = '';
           if (p.availability === 'in_stock') availText = 'In Stock';
           else if (p.availability === 'out_of_stock') availText = 'Out of Stock';

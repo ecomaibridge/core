@@ -158,12 +158,56 @@ class PrestaShopConnector extends BaseConnector
         return $normalized[0] ?? null;
     }
 
-    public function searchProducts(string $query, int $limit = 20): array
-    {
+    public function searchProducts(
+        string $query,
+        int $limit = 20,
+        bool $excludeOutOfStock = true,
+        ?float $minPrice = null,
+        ?float $maxPrice = null,
+        ?string $category = null
+    ): array {
         $limit      = min($limit, Config::get('api.pagination.max_limit', 100));
         $searchTerm = '%' . $query . '%';
 
-        $stmt = $this->db->prepare("
+        $stockTable           = $this->table('stock_available');
+        $categoryProductTable = $this->table('category_product');
+        $categoryLangTable    = $this->table('category_lang');
+
+        $extraWhere    = [];
+        $extraBindings = [];
+
+        if ($minPrice !== null) {
+            $extraWhere[]                = 'p.price >= :min_price';
+            $extraBindings[':min_price'] = $minPrice;
+        }
+        if ($maxPrice !== null) {
+            $extraWhere[]                = 'p.price <= :max_price';
+            $extraBindings[':max_price'] = $maxPrice;
+        }
+        if ($excludeOutOfStock) {
+            $extraWhere[] = "EXISTS (
+                SELECT 1 FROM {$stockTable} sa
+                WHERE sa.id_product = p.id_product
+                  AND sa.id_product_attribute = 0
+                  AND sa.quantity > 0
+            )";
+        }
+        if ($category !== null && $category !== '') {
+            $extraWhere[] = "EXISTS (
+                SELECT 1 FROM {$categoryProductTable} cp
+                JOIN {$categoryLangTable} cl
+                    ON cp.id_category = cl.id_category
+                   AND cl.id_lang = :cat_lang_id
+                WHERE cp.id_product = p.id_product
+                  AND (cl.name LIKE :category OR cl.link_rewrite LIKE :category)
+            )";
+            $extraBindings[':cat_lang_id'] = $this->languageId;
+            $extraBindings[':category']    = '%' . $category . '%';
+        }
+
+        $extraWhereSql = $extraWhere ? ' AND ' . implode(' AND ', $extraWhere) : '';
+
+        $sql = "
             SELECT DISTINCT p.id_product, p.reference, p.price,
                    p.width, p.height, p.depth AS length_val, p.weight,
                    p.active, p.date_add, p.date_upd, p.product_type,
@@ -184,11 +228,14 @@ class PrestaShopConnector extends BaseConnector
                   OR pl.description_short LIKE :q3
                   OR p.reference      LIKE :q4
               )
+              {$extraWhereSql}
             ORDER BY
                 CASE WHEN pl.name LIKE :q5 THEN 0 ELSE 1 END,
                 pl.name ASC
             LIMIT :limit
-        ");
+        ";
+
+        $stmt = $this->db->prepare($sql);
         $stmt->bindValue(':lang_id',  $this->languageId, PDO::PARAM_INT);
         $stmt->bindValue(':shop_id',  $this->shopId,     PDO::PARAM_INT);
         $stmt->bindValue(':shop_id2', $this->shopId,     PDO::PARAM_INT);
@@ -198,6 +245,13 @@ class PrestaShopConnector extends BaseConnector
         $stmt->bindValue(':q4', $searchTerm);
         $stmt->bindValue(':q5', $searchTerm);
         $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        foreach ($extraBindings as $name => $value) {
+            if ($name === ':cat_lang_id') {
+                $stmt->bindValue($name, $value, PDO::PARAM_INT);
+            } else {
+                $stmt->bindValue($name, $value);
+            }
+        }
         $stmt->execute();
 
         return $this->normalizeProducts($stmt->fetchAll());

@@ -216,7 +216,8 @@ return [
         'base_url' => '',               // Only needed for 'custom' provider (any OpenAI-compatible API)
         'model' => '',                   // Leave empty for provider default
         'max_tokens' => 1024,
-        'rate_limit' => 10,              // Max requests per IP per minute
+        'rate_limit' => 10,              // Max requests per IP per minute (set to 0 to disable)
+        'daily_cap'  => 10,              // Max messages per IP per day (set to 0 to disable; protects LLM budget)
         'allowed_origins' => ['*'],      // CORS origins for the widget
         'system_prompt' => '',           // Leave empty for default prompt
     ],

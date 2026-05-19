@@ -25,6 +25,53 @@
 class McpTools
 {
     /**
+     * Get the tool definitions exposed to the LLM during in-widget chat.
+     *
+     * Distinct from getDefinitions() (broader MCP catalog): chat exposes only
+     * `search_products` with price + category filters. Optional fields are
+     * typed as `["<type>", "null"]` because smaller LLMs (e.g. llama-3.1-8b)
+     * serialise unused arguments as JSON `null` rather than omitting them.
+     */
+    public static function getChatTools(): array
+    {
+        return [
+            [
+                'name'        => 'search_products',
+                'description' => 'Search the store catalog. Call this whenever the customer asks about products — including general browsing, specific items, recommendations, or product availability. Extract filters from the user\'s message: if they mention a price like "under $100" use max_price=100; if they say "above $50" use min_price=50; if they name a category use category. Always include a query keyword (e.g. "jacket", "shoes"). Do NOT call this for greetings, store policies, shipping, returns, or off-topic questions.',
+                'parameters'  => [
+                    'type'                 => 'object',
+                    'additionalProperties' => false,
+                    'properties'           => [
+                        'query'     => [
+                            'type'        => 'string',
+                            'description' => 'Keyword(s) describing the product the customer wants — usually a noun like "jacket", "running shoes", "blue shirt".',
+                        ],
+                        'min_price' => [
+                            'type'        => ['number', 'null'],
+                            'description' => 'Minimum price (inclusive). Omit or pass null if not specified by the customer.',
+                        ],
+                        'max_price' => [
+                            'type'        => ['number', 'null'],
+                            'description' => 'Maximum price (inclusive). Omit or pass null if not specified by the customer.',
+                        ],
+                        'category'  => [
+                            'type'        => ['string', 'null'],
+                            'description' => 'Restrict results to a category by slug or name. Omit or pass null unless the customer explicitly named a category.',
+                        ],
+                        'limit'     => [
+                            'type'        => ['integer', 'null'],
+                            'description' => 'Maximum number of results (1-10). Default 6 if omitted/null.',
+                            'minimum'     => 1,
+                            'maximum'     => 10,
+                        ],
+                    ],
+                    'required'             => ['query'],
+                ],
+            ],
+        ];
+    }
+
+    /**
      * Get MCP tool definitions for tools/list.
      */
     public static function getDefinitions(): array

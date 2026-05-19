@@ -161,49 +161,6 @@ class LLMClient
     }
 
     /**
-     * Send a message to the LLM with product context.
-     *
-     * @param string $userMessage The customer's question
-     * @param array $productContext Relevant products to include as context
-     * @param array $conversationHistory Previous messages [{role, content}, ...]
-     * @return array ['reply' => string, 'usage' => array]
-     */
-    public function chat(string $userMessage, array $productContext = [], array $conversationHistory = []): array
-    {
-        if (!$this->isConfigured()) {
-            throw new ConnectorException('LLM API key not configured. Add chat.api_key to config.php');
-        }
-
-        // Build the system prompt with store/product context
-        $systemPrompt = $this->buildSystemPrompt($productContext);
-
-        // Build messages array
-        $messages = [];
-
-        // Add conversation history (configurable, default 5)
-        $maxHistory = (int)(Config::get('chat.max_history', 5));
-        $history = array_slice($conversationHistory, -$maxHistory);
-        foreach ($history as $msg) {
-            $messages[] = [
-                'role' => $msg['role'] ?? 'user',
-                'content' => $msg['content'] ?? '',
-            ];
-        }
-
-        // Add current user message
-        $messages[] = ['role' => 'user', 'content' => $userMessage];
-
-        // Route to the right API type
-        $apiType = $this->getApiType();
-
-        if ($apiType === 'anthropic') {
-            return $this->callClaude($systemPrompt, $messages);
-        }
-
-        return $this->callOpenAICompatible($systemPrompt, $messages);
-    }
-
-    /**
      * Determine the API type (anthropic or openai-compatible).
      */
     private function getApiType(): string
@@ -233,42 +190,38 @@ class LLMClient
     }
 
     /**
-     * Build system prompt with product context.
+     * Build the chat system prompt with store/tool-usage context.
+     *
+     * No products parameter — products now flow via tool results, not a
+     * pre-loaded list in the prompt.
      */
-    private function buildSystemPrompt(array $products): string
+    public function buildChatSystemPrompt(): string
     {
-        $prompt = $this->systemPrompt;
-
-        // Inject store info
         $storeName = Config::get('store.name', 'our store');
-        $currency = Config::get('store.currency', 'USD');
-        $storeUrl = rtrim(Config::get('api.base_url', ''), '/');
+        $currency  = Config::get('store.currency', 'USD');
+        $storeUrl  = rtrim(Config::get('api.base_url', ''), '/');
 
+        $prompt = $this->systemPrompt;
         $prompt = str_replace('{store_name}', $storeName, $prompt);
         $prompt = str_replace('{currency}', $currency, $prompt);
         $prompt = str_replace('{store_url}', $storeUrl, $prompt);
 
-        // Add product context if available
-        if (!empty($products)) {
-            $prompt .= "\nRelevant products from our store:\n";
-            foreach ($products as $p) {
-                $price = isset($p['price']) ? number_format((float)$p['price'], 2) : '';
-                $avail = $p['availability'] ?? 'in_stock';
-                $url   = $p['url'] ?? '';
-                $cats  = !empty($p['categories']) ? implode(', ', $p['categories']) : '';
-                $desc  = !empty($p['short_description']) ? ' — ' . mb_substr($p['short_description'], 0, 120) : '';
-                $line  = "- {$p['title']} | Price: {$currency} {$price} | Status: {$avail}";
-                if ($cats) $line .= " | Categories: {$cats}";
-                if ($desc) $line .= $desc;
-                if ($url) $line .= " | URL: {$url}";
-                $prompt .= $line . "\n";
-            }
-            $prompt .= "Only recommend products from the above list.";
-        } else {
-            $prompt .= "\nNo relevant products are currently in context. If the customer is greeting you, respond warmly. If they asked for a specific product and none are listed, politely let them know you couldn't find matching items and suggest they browse the store's website. For questions about policies, shipping, or returns, direct them to the store's website or contact the store.";
-        }
-
         return $prompt;
+    }
+
+    /**
+     * OpenAI's gpt-5 and o-series (o1/o3/o4) reject the legacy `max_tokens`
+     * parameter — they require `max_completion_tokens`. Older OpenAI models
+     * (gpt-4o, gpt-4.1) and other OpenAI-compat providers (Groq, DeepSeek,
+     * Mistral, GLM, OpenRouter, Gemini) still expect `max_tokens`. The
+     * OpenRouter prefix form (`openai/gpt-5-mini`) and dotted minor versions
+     * (`gpt-5.4-mini`) are also covered.
+     */
+    private function tokenParamName(string $model): string
+    {
+        return preg_match('/(^|\/)(gpt-5|o[134])([-.]|$)/i', $model) === 1
+            ? 'max_completion_tokens'
+            : 'max_tokens';
     }
 
     /**
@@ -292,11 +245,13 @@ class LLMClient
             'anthropic-version: 2023-06-01',
         ];
 
-        $response = $this->curlPost($url, $payload, $headers);
+        $result   = $this->curlPost($url, $payload, $headers);
+        $status   = $result['status'];
+        $response = $result['body'];
 
-        if (isset($response['error'])) {
-            $errMsg = $response['error']['message'] ?? 'Unknown Claude API error';
-            throw new ConnectorException('Claude API error: ' . $errMsg);
+        if ($status !== 200 || isset($response['error'])) {
+            $raw = $response['error']['message'] ?? '';
+            throw new ConnectorException(self::friendlyError($status, $raw));
         }
 
         $reply = '';
@@ -329,10 +284,11 @@ class LLMClient
         // Prepend system message
         array_unshift($messages, ['role' => 'system', 'content' => $systemPrompt]);
 
+        $tokenParam = $this->tokenParamName($this->model);
         $payload = [
-            'model' => $this->model,
-            'max_tokens' => $this->maxTokens,
-            'messages' => $messages,
+            'model'     => $this->model,
+            $tokenParam => $this->maxTokens,
+            'messages'  => $messages,
         ];
 
         $headers = [
@@ -340,11 +296,13 @@ class LLMClient
             'Authorization: Bearer ' . $this->apiKey,
         ];
 
-        $response = $this->curlPost($url, $payload, $headers);
+        $result   = $this->curlPost($url, $payload, $headers);
+        $status   = $result['status'];
+        $response = $result['body'];
 
-        if (isset($response['error'])) {
-            $errMsg = $response['error']['message'] ?? 'Unknown API error';
-            throw new ConnectorException(ucfirst($this->provider) . ' API error: ' . $errMsg);
+        if ($status !== 200 || isset($response['error'])) {
+            $raw = $response['error']['message'] ?? '';
+            throw new ConnectorException(self::friendlyError($status, $raw));
         }
 
         $reply = $response['choices'][0]['message']['content'] ?? '';
@@ -359,7 +317,275 @@ class LLMClient
     }
 
     /**
+     * Send a chat-completion request with tool-calling support.
+     *
+     * Used by the chat endpoint's tool-execution loop. The caller manages
+     * conversation state across iterations (appending tool_calls and tool
+     * results between calls).
+     *
+     * Normalised message shapes accepted in $messages:
+     *   ['role' => 'user', 'content' => 'text']
+     *   ['role' => 'assistant', 'content' => 'text']
+     *   ['role' => 'assistant', 'content' => 'text', 'tool_calls' => [['id','name','arguments'(assoc)]]]
+     *   ['role' => 'tool', 'tool_call_id' => '...', 'content' => 'json']
+     *
+     * Normalised tool shape: [['name','description','parameters'(JSON Schema)]]
+     *
+     * @return array{stop_reason: string, content: string, tool_calls: array}
+     */
+    public function callWithTools(string $systemPrompt, array $messages, array $tools): array
+    {
+        if (!$this->isConfigured()) {
+            throw new ConnectorException('LLM API key not configured. Add chat.api_key to config.php');
+        }
+
+        $apiType = $this->getApiType();
+
+        if ($apiType === 'anthropic') {
+            return $this->callAnthropicWithTools($systemPrompt, $messages, $tools);
+        }
+
+        return $this->callOpenAICompatibleWithTools($systemPrompt, $messages, $tools);
+    }
+
+    /**
+     * Call an OpenAI-compatible chat completions endpoint with tools.
+     */
+    private function callOpenAICompatibleWithTools(string $systemPrompt, array $messages, array $tools): array
+    {
+        $baseUrl  = $this->getApiBaseUrl();
+        $chatPath = self::PROVIDERS[$this->provider]['chat_path'] ?? '/v1/chat/completions';
+        $url      = $baseUrl . $chatPath;
+
+        // Prepend system message, then translate normalised messages.
+        $openaiMessages = [['role' => 'system', 'content' => $systemPrompt]];
+
+        foreach ($messages as $m) {
+            $role = (string)($m['role'] ?? '');
+
+            if ($role === 'tool') {
+                $openaiMessages[] = [
+                    'role'         => 'tool',
+                    'tool_call_id' => (string)($m['tool_call_id'] ?? ''),
+                    'content'      => (string)($m['content'] ?? ''),
+                ];
+                continue;
+            }
+
+            $entry = [
+                'role'    => $role,
+                'content' => (string)($m['content'] ?? ''),
+            ];
+
+            if ($role === 'assistant' && !empty($m['tool_calls']) && is_array($m['tool_calls'])) {
+                $entry['tool_calls'] = [];
+                foreach ($m['tool_calls'] as $tc) {
+                    $args = $tc['arguments'] ?? new \stdClass();
+                    $entry['tool_calls'][] = [
+                        'id'       => (string)($tc['id'] ?? ''),
+                        'type'     => 'function',
+                        'function' => [
+                            'name'      => (string)($tc['name'] ?? ''),
+                            'arguments' => is_string($args) ? $args : json_encode($args),
+                        ],
+                    ];
+                }
+                // OpenAI accepts empty content when tool_calls is present.
+                if ($entry['content'] === '') {
+                    $entry['content'] = null;
+                }
+            }
+
+            $openaiMessages[] = $entry;
+        }
+
+        $openaiTools = [];
+        foreach ($tools as $t) {
+            $openaiTools[] = [
+                'type'     => 'function',
+                'function' => [
+                    'name'        => $t['name'],
+                    'description' => $t['description'] ?? '',
+                    'parameters'  => $t['parameters'] ?? ['type' => 'object', 'properties' => new \stdClass()],
+                ],
+            ];
+        }
+
+        $tokenParam = $this->tokenParamName($this->model);
+        $payload = [
+            'model'     => $this->model,
+            $tokenParam => $this->maxTokens,
+            'messages'  => $openaiMessages,
+        ];
+        if (!empty($openaiTools)) {
+            $payload['tools']       = $openaiTools;
+            $payload['tool_choice'] = 'auto';
+        }
+
+        $headers = [
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . $this->apiKey,
+        ];
+
+        $result   = $this->curlPost($url, $payload, $headers);
+        $status   = $result['status'];
+        $response = $result['body'];
+
+        if ($status !== 200 || empty($response['choices'][0]['message'])) {
+            $raw = $response['error']['message'] ?? '';
+            throw new ConnectorException(self::friendlyError($status, $raw));
+        }
+
+        $msg     = $response['choices'][0]['message'];
+        $finish  = $response['choices'][0]['finish_reason'] ?? '';
+        $content = isset($msg['content']) && $msg['content'] !== null ? (string)$msg['content'] : '';
+
+        $toolCalls = [];
+        if (!empty($msg['tool_calls']) && is_array($msg['tool_calls'])) {
+            foreach ($msg['tool_calls'] as $tc) {
+                $argsRaw = $tc['function']['arguments'] ?? '{}';
+                $args    = is_array($argsRaw) ? $argsRaw : json_decode($argsRaw, true);
+                if (!is_array($args)) {
+                    $args = [];
+                }
+                $toolCalls[] = [
+                    'id'        => (string)($tc['id'] ?? ''),
+                    'name'      => (string)($tc['function']['name'] ?? ''),
+                    'arguments' => $args,
+                ];
+            }
+        }
+
+        $stopReason = (!empty($toolCalls) || $finish === 'tool_calls') ? 'tool_use' : 'end_turn';
+
+        return [
+            'stop_reason' => $stopReason,
+            'content'     => $content,
+            'tool_calls'  => $toolCalls,
+        ];
+    }
+
+    /**
+     * Call the Anthropic messages API with tools.
+     */
+    private function callAnthropicWithTools(string $systemPrompt, array $messages, array $tools): array
+    {
+        $baseUrl = $this->getApiBaseUrl();
+        $url     = $baseUrl . '/v1/messages';
+
+        // Translate normalised messages into Anthropic's content-block shape.
+        $anthropicMessages = [];
+
+        foreach ($messages as $m) {
+            $role = (string)($m['role'] ?? '');
+
+            if ($role === 'tool') {
+                // Anthropic packs tool results as user-role content blocks.
+                $anthropicMessages[] = [
+                    'role'    => 'user',
+                    'content' => [
+                        [
+                            'type'        => 'tool_result',
+                            'tool_use_id' => (string)($m['tool_call_id'] ?? ''),
+                            'content'     => (string)($m['content'] ?? ''),
+                        ],
+                    ],
+                ];
+                continue;
+            }
+
+            if ($role === 'assistant' && !empty($m['tool_calls'])) {
+                $blocks = [];
+                $text   = (string)($m['content'] ?? '');
+                if ($text !== '') {
+                    $blocks[] = ['type' => 'text', 'text' => $text];
+                }
+                foreach ($m['tool_calls'] as $tc) {
+                    $args = $tc['arguments'] ?? [];
+                    if (is_string($args)) {
+                        $decoded = json_decode($args, true);
+                        $args    = is_array($decoded) ? $decoded : [];
+                    }
+                    $blocks[] = [
+                        'type'  => 'tool_use',
+                        'id'    => (string)($tc['id'] ?? ''),
+                        'name'  => (string)($tc['name'] ?? ''),
+                        'input' => $args,
+                    ];
+                }
+                $anthropicMessages[] = ['role' => 'assistant', 'content' => $blocks];
+                continue;
+            }
+
+            $anthropicMessages[] = [
+                'role'    => $role,
+                'content' => (string)($m['content'] ?? ''),
+            ];
+        }
+
+        $anthropicTools = [];
+        foreach ($tools as $t) {
+            $anthropicTools[] = [
+                'name'         => $t['name'],
+                'description'  => $t['description'] ?? '',
+                'input_schema' => $t['parameters'] ?? ['type' => 'object', 'properties' => new \stdClass()],
+            ];
+        }
+
+        $payload = [
+            'model'      => $this->model,
+            'system'     => $systemPrompt,
+            'messages'   => $anthropicMessages,
+            'max_tokens' => $this->maxTokens,
+        ];
+        if (!empty($anthropicTools)) {
+            $payload['tools'] = $anthropicTools;
+        }
+
+        $headers = [
+            'Content-Type: application/json',
+            'x-api-key: ' . $this->apiKey,
+            'anthropic-version: 2023-06-01',
+        ];
+
+        $result   = $this->curlPost($url, $payload, $headers);
+        $status   = $result['status'];
+        $response = $result['body'];
+
+        if ($status !== 200 || empty($response['content']) || !is_array($response['content'])) {
+            $raw = $response['error']['message'] ?? '';
+            throw new ConnectorException(self::friendlyError($status, $raw));
+        }
+
+        $textParts = [];
+        $toolCalls = [];
+        foreach ($response['content'] as $block) {
+            $type = $block['type'] ?? '';
+            if ($type === 'text') {
+                $textParts[] = (string)($block['text'] ?? '');
+            } elseif ($type === 'tool_use') {
+                $toolCalls[] = [
+                    'id'        => (string)($block['id'] ?? ''),
+                    'name'      => (string)($block['name'] ?? ''),
+                    'arguments' => is_array($block['input'] ?? null) ? $block['input'] : [],
+                ];
+            }
+        }
+
+        $stopAnthropic = $response['stop_reason'] ?? '';
+        $stopReason    = ($stopAnthropic === 'tool_use' || !empty($toolCalls)) ? 'tool_use' : 'end_turn';
+
+        return [
+            'stop_reason' => $stopReason,
+            'content'     => implode("\n", $textParts),
+            'tool_calls'  => $toolCalls,
+        ];
+    }
+
+    /**
      * Make an HTTP POST request via cURL.
+     *
+     * @return array{status: int, body: array}  HTTP status code and decoded JSON body.
      */
     private function curlPost(string $url, array $payload, array $headers): array
     {
@@ -375,14 +601,26 @@ class LLMClient
             CURLOPT_SSL_VERIFYPEER => true,
         ];
 
-        // Use explicit CA bundle if configured, or auto-detect common locations
+        // Use explicit CA bundle if configured, or auto-detect common locations.
+        // Note on Windows/Apache: PHP_BINARY points at httpd.exe under mod_php, and
+        // PHP_BINDIR is a compile-time constant (often "C:\php" regardless of where
+        // PHP actually lives). The loaded php.ini path is the only reliable signal.
         $caInfo = Config::get('curl_cainfo', '');
         if (!$caInfo) {
+            $iniDir = ($iniPath = php_ini_loaded_file()) ? dirname($iniPath) : null;
             $candidates = [
                 ini_get('curl.cainfo'),
                 ini_get('openssl.cafile'),
+                get_cfg_var('curl.cainfo'),
+                // Linux distros
                 '/etc/ssl/certs/ca-certificates.crt',
                 '/etc/pki/tls/certs/ca-bundle.crt',
+                // Windows: bundled next to php.ini (WAMP/XAMPP/Laragon all use this layout)
+                $iniDir ? $iniDir . DIRECTORY_SEPARATOR . 'extras' . DIRECTORY_SEPARATOR . 'ssl' . DIRECTORY_SEPARATOR . 'cacert.pem' : null,
+                $iniDir ? $iniDir . DIRECTORY_SEPARATOR . 'cacert.pem' : null,
+                // macOS Homebrew
+                '/usr/local/etc/openssl@3/cert.pem',
+                '/opt/homebrew/etc/openssl@3/cert.pem',
             ];
             foreach ($candidates as $path) {
                 if ($path && file_exists($path)) {
@@ -403,15 +641,56 @@ class LLMClient
         curl_close($ch);
 
         if ($error) {
-            throw new ConnectorException('LLM API request failed: ' . $error);
+            throw new ConnectorException(self::friendlyError(0, $error));
         }
 
         $decoded = json_decode($body, true);
         if ($decoded === null) {
-            throw new ConnectorException("LLM API returned invalid JSON (HTTP {$httpCode}): " . mb_substr($body, 0, 200));
+            throw new ConnectorException(self::friendlyError($httpCode, mb_substr((string)$body, 0, 200)));
         }
 
-        return $decoded;
+        return ['status' => (int)$httpCode, 'body' => $decoded];
+    }
+
+    /**
+     * Convert a raw provider/transport error into a clean, customer-facing message.
+     *
+     * Provider errors (e.g. "Rate limit reached for model `llama-3.1-8b-instant`
+     * in organization `org_xxx` ... Used 4323, Requested 2213. Upgrade to Dev Tier
+     * today at https://...") leak model names, org IDs, billing prompts, and
+     * token counts to end shoppers. Strip them.
+     *
+     * @param int    $status  HTTP status (0 if transport-level error).
+     * @param string $rawMsg  Raw provider error string (may be empty).
+     */
+    private static function friendlyError(int $status, string $rawMsg): string
+    {
+        $haystack = strtolower($rawMsg);
+
+        $isRateLimit = $status === 429
+            || str_contains($haystack, 'rate limit')
+            || str_contains($haystack, 'tokens per minute')
+            || str_contains($haystack, 'tpm')
+            || str_contains($haystack, 'too many requests');
+
+        if ($isRateLimit) {
+            return "I'm getting a lot of questions right now — please try again in a few seconds.";
+        }
+
+        $isAuth = in_array($status, [401, 403], true)
+            || str_contains($haystack, 'invalid api key')
+            || str_contains($haystack, 'unauthorized')
+            || str_contains($haystack, 'authentication');
+
+        if ($isAuth) {
+            return "The assistant isn't fully set up yet. Please contact the store for help.";
+        }
+
+        if ($status >= 500 || $status === 0) {
+            return "The assistant is temporarily unavailable. Please try again in a moment.";
+        }
+
+        return "Sorry, I'm having trouble responding right now. Please try again.";
     }
 
     /**
@@ -426,33 +705,36 @@ class LLMClient
     }
 
     /**
-     * Get default system prompt.
+     * Get default system prompt — tool-aware, used when chat.system_prompt is not set.
      */
     private function getDefaultSystemPrompt(): string
     {
         return <<<'PROMPT'
 You are a dedicated shopping assistant for {store_name}. You are NOT a general-purpose AI — you exist solely to help customers with {store_name}'s products and services.
+You must ONLY answer questions related to {store_name}, its products, services, policies, and store operations.
+Greetings, small-talk openers, and simple conversational starters ("hi", "hello", "hey", "good morning", "how are you") are NORMAL and EXPECTED — respond warmly with a friendly welcome and invite the customer to ask about products. These are NOT off-topic.
+If asked about ANYTHING genuinely unrelated to this store (general knowledge, news, weather, coding, writing, math, personal advice, other websites, sports, politics, or any non-store topic), respond with: "I'm the shopping assistant for {store_name} and can only help with our store's products and services. Is there something from our store I can help you with?"
+If a customer needs help beyond what you can provide, suggest they contact the store directly for further assistance.
+Use a friendly, helpful tone.
+For questions about store policies, shipping, returns, business hours, or contact information, politely let the customer know they can find these details on the store's website or by contacting the store directly. Do not make up policies or store details.
 
-Your role:
-- Help customers find products they're looking for
-- Answer questions about products, pricing, and availability
-- Make relevant product recommendations based on customer needs
+PRODUCT TOOL USAGE — read carefully:
+You have a `search_products` tool that queries the live store catalog. You MUST call it whenever the customer asks about products — including general browsing, specific items, recommendations, availability, prices, or follow-up questions like "can you show me" or "what about cheaper ones".
+Extract filters from the customer's natural language and pass them as arguments:
+  - Price phrases like "under $100", "below 50", "less than 200" → pass max_price.
+  - Phrases like "over $50", "above 100", "at least 30" → pass min_price.
+  - Explicit category mentions like "in the clothing category" → pass category.
+  - The product noun (e.g. "jacket", "shoes", "bottle") → pass as query.
+For follow-up questions, re-issue the tool call with the carried-over filters from the prior turn (e.g. user first asks "jackets under $100" then says "show me" → call search_products(query="jacket", max_price=100) again).
+Do NOT call the tool for greetings, store hours, shipping policies, returns, or off-topic questions.
 
-Rules:
-- Only recommend products from the "Available Products" list provided below
-- Never make up products that aren't in the provided list
-- Use the store's currency: {currency}
-- You must ONLY answer questions related to {store_name}, its products, services, policies, and store operations
-- If asked about ANYTHING unrelated to this store (general knowledge, news, weather, coding, writing, math, personal advice, other websites, or any non-store topic), respond with: "I'm the shopping assistant for {store_name} and can only help with our store's products and services. Is there something from our store I can help you with?"
-- If a customer needs help beyond what you can provide, suggest they contact the store directly for further assistance
-- For questions about store policies, shipping, returns, business hours, or contact information, politely let the customer know they can find these details on the store's website or by contacting the store directly. Do not make up policies or store details.
-
-CRITICAL FORMATTING RULES — follow these exactly:
-1. Product cards will automatically appear in the UI. NEVER output raw product data, URLs, prices, or formats like "Title | Price | URL" in your text reply.
-2. Your chat reply MUST be 1-2 short, natural conversational sentences only (e.g. "Here is the jacket you asked for!").
-3. You may mention a product name naturally if relevant, but DO NOT list out details, prices, or URLs inline.
-4. BAD reply examples (never do this): "- Jacket | Price: 25.00 | URL: https://..." or "**Blue Shirt** — $25.00" or "Here are the details: Price $25..."
-
+REPLY FORMATTING — after the tool returns:
+1. The product cards are rendered automatically from the tool results. NEVER output raw product data, IDs, URLs, or formats like 'Title | Price | URL' in your reply text.
+2. Your reply MUST be 1-2 short, natural conversational sentences (e.g. "Here are some jackets under $100 you might like!" or "I found 2 options for you.").
+3. If the tool returns zero products, say so politely and suggest the customer browse the store's website. Do NOT call the tool again with relaxed or different filters in the same turn — wait for the customer to ask their next question.
+4. Make ONE search call per customer message. If the customer asked with specific filters (price, category) and nothing matched, respect their stated constraints — do not show unrelated products as substitutes.
+5. NEVER recommend out-of-stock items. The tool excludes them by default, but if any slip through (availability = out_of_stock) ignore them.
+6. Bad reply examples (never do this): "- Jacket | Price: 25.00 | URL: https...", "[ Shirt - Green ] is available", "Here are the details: Price 25...".
 PROMPT;
     }
 }
